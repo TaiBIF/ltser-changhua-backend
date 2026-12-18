@@ -61,6 +61,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from datetime import datetime, timedelta
 from pathlib import Path
+from math import isfinite
 from user.models import DownloadRecord
 from django.http import FileResponse
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -417,14 +418,19 @@ class BirdSurveyAPIView(APIView):
 
 
 class BirdSurveyMapAPIView(APIView):
-    TBIA_MAP_API_URL = "https://tbiadata.tw/api/v1/map"
-    VALID_GRID_LEVELS = {"1", "5", "10", "100"}
+    TBIA_MAP_API_URL = "https://tbiadata.tw/api/v2/map"
+    GRID_MAX_SPANS = {"1": 1, "5": 10, "10": 20, "100": 40}
     DEFAULT_BOUNDED_BY = ("121,25,120,24", "121,24,120,23")
 
     def get(self, request):
         grid = request.query_params.get("grid", "1")
-        if grid not in self.VALID_GRID_LEVELS:
-            grid = "1"
+        if grid not in self.GRID_MAX_SPANS:
+            raise ValidationError({"grid": "網格大小須為 1、5、10 或 100 公里。"})
+
+        bounded_by = request.query_params.get("boundedBy")
+        bounds = self.DEFAULT_BOUNDED_BY if bounded_by is None else (bounded_by,)
+        for bound in bounds:
+            self.validate_bounds(bound, grid)
 
         try:
             results = [
@@ -433,9 +439,22 @@ class BirdSurveyMapAPIView(APIView):
                     grid,
                     bounded_by,
                 )
-                for bounded_by in self.DEFAULT_BOUNDED_BY
+                for bounded_by in bounds
             ]
             result = self.merge_map_results(results)
+        except requests.HTTPError as exc:
+            upstream = exc.response
+            message = "TBIA 地圖服務回應失敗。"
+            try:
+                message = upstream.json().get("status", {}).get("message") or message
+            except (ValueError, AttributeError, TypeError):
+                pass
+            response_status = (
+                status.HTTP_400_BAD_REQUEST
+                if upstream is not None and upstream.status_code == 400
+                else status.HTTP_502_BAD_GATEWAY
+            )
+            return Response({"error": message}, status=response_status)
         except requests.RequestException as exc:
             return Response(
                 {"error": f"TBIA map API request failed: {str(exc)}"},
@@ -443,20 +462,44 @@ class BirdSurveyMapAPIView(APIView):
             )
         except ValueError:
             return Response(
-                {"error": "TBIA map API returned invalid JSON."},
+                {"error": "TBIA 地圖服務回傳的 GeoJSON 格式錯誤。"},
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
         return Response(result, status=status.HTTP_200_OK)
 
-    def fetch_map_data(self, request, grid, default_bounded_by):
+    def validate_bounds(self, bounded_by, grid):
+        try:
+            east, north, west, south = map(float, bounded_by.split(","))
+        except (ValueError, AttributeError):
+            raise ValidationError({"boundedBy": "請提供最大經度,最大緯度,最小經度,最小緯度。"})
+
+        if not (
+            all(isfinite(value) for value in (east, north, west, south))
+            and -180 <= west < east <= 180
+            and -90 <= south < north <= 90
+        ):
+            raise ValidationError({"boundedBy": "經緯度範圍或最大、最小值順序錯誤。"})
+
+        max_span = self.GRID_MAX_SPANS[grid]
+        if east - west > max_span or north - south > max_span:
+            raise ValidationError({
+                "boundedBy": f"{grid} 公里網格的經緯度跨度不可超過 {max_span} 度，請縮小範圍或改用較大網格。"
+            })
+
+    def fetch_map_data(self, request, grid, bounded_by):
         params = {
-            "boundedBy": request.query_params.get("boundedBy", default_bounded_by),
+            "boundedBy": bounded_by,
             "grid": grid,
-            "bioGroup": "鳥類",
+            "taxonGroup": "鳥類",
             "county": "彰化縣",
             "municipality": "芳苑鄉",
         }
+
+        for key in ("taxonID", "year"):
+            value = request.query_params.get(key)
+            if value:
+                params[key] = value
 
         response = requests.get(
             self.TBIA_MAP_API_URL,
@@ -467,22 +510,38 @@ class BirdSurveyMapAPIView(APIView):
         return response.json()
 
     def merge_map_results(self, results):
-        if not results:
-            return {}
-
-        merged = dict(results[0])
-        merged_data = dict(merged.get("data", {}))
         merged_features = []
+        seen_grids = set()
 
         for result in results:
-            data = result.get("data", {})
-            features = data.get("features", [])
-            if features:
-                merged_features.extend(features)
+            if (
+                not isinstance(result, dict)
+                or result.get("type") != "FeatureCollection"
+                or not isinstance(result.get("features"), list)
+            ):
+                raise ValueError("Invalid GeoJSON FeatureCollection")
+            for feature in result["features"]:
+                if not isinstance(feature, dict) or feature.get("type") != "Feature":
+                    raise ValueError("Invalid GeoJSON feature")
+                properties = feature.get("properties")
+                geometry = feature.get("geometry")
+                if (
+                    not isinstance(properties, dict)
+                    or not isinstance(geometry, dict)
+                    or geometry.get("type") not in ("Polygon", "MultiPolygon")
+                    or not isinstance(geometry.get("coordinates"), list)
+                    or any(properties.get(key) is None for key in (
+                        "counts", "current_grid_level", "current_grid"
+                    ))
+                ):
+                    raise ValueError("Invalid GeoJSON grid")
+                grid_key = (str(properties["current_grid_level"]), str(properties["current_grid"]))
+                if grid_key not in seen_grids:
+                    seen_grids.add(grid_key)
+                    merged_features.append(feature)
 
-        merged_data["features"] = merged_features
-        merged["data"] = merged_data
-        return merged
+        # Preserve the frontend's existing response contract.
+        return {"data": {"type": "FeatureCollection", "features": merged_features}}
 
 
 class LiteratureAPIView(APIView):
