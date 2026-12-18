@@ -353,12 +353,12 @@ class WaterQualityAPIView(APIView):
 
 
 class BirdSurveyAPIView(APIView):
-    TBIA_OCCURRENCE_API_URL = "https://tbiadata.tw/api/v1/occurrence"
+    TBIA_OCCURRENCE_API_URL = "https://tbiadata.tw/api/v2/occurrence"
 
     def get(self, request):
         limit = self.get_limit(request.query_params.get("limit", 20))
         params = {
-            "bioGroup": "鳥類",
+            "taxonGroup": "鳥類",
             "county": "彰化縣",
             "municipality": "芳苑鄉",
             "limit": limit,
@@ -377,6 +377,26 @@ class BirdSurveyAPIView(APIView):
             )
             response.raise_for_status()
             result = response.json()
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("data"), list)
+                or not isinstance(result.get("meta"), dict)
+                or not isinstance(result.get("links"), dict)
+            ):
+                raise ValueError("Invalid occurrence response")
+        except requests.HTTPError as exc:
+            upstream = exc.response
+            message = "TBIA 物種出現紀錄服務回應失敗。"
+            try:
+                message = upstream.json().get("status", {}).get("message") or message
+            except (ValueError, AttributeError, TypeError):
+                pass
+            response_status = (
+                status.HTTP_400_BAD_REQUEST
+                if upstream is not None and upstream.status_code == 400
+                else status.HTTP_502_BAD_GATEWAY
+            )
+            return Response({"error": message}, status=response_status)
         except requests.RequestException as exc:
             return Response(
                 {"error": f"TBIA API request failed: {str(exc)}"},
@@ -384,7 +404,7 @@ class BirdSurveyAPIView(APIView):
             )
         except ValueError:
             return Response(
-                {"error": "TBIA API returned invalid JSON."},
+                {"error": "TBIA 物種出現紀錄服務回傳格式錯誤。"},
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
@@ -400,7 +420,7 @@ class BirdSurveyAPIView(APIView):
         return min(max(limit, 1), 1000)
 
     def rewrite_links(self, request, links):
-        rewritten_links = {}
+        rewritten_links = {"next": None}
         if links.get("self"):
             rewritten_links["self"] = request.build_absolute_uri()
 
